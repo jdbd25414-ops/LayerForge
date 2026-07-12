@@ -1,0 +1,15 @@
+.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+node_modules/
+models/**/*.pt
+models/**/*.pth
+models/**/*.safetensors
+vendor/sam2/
+work/
+outputs/
+coverage.xml
+.coverage

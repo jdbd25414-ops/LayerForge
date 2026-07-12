@@ -1,0 +1,4 @@
+interface:
+  display_name: "LayerForge"
+  short_description: "将二次元角色立绘半自动拆成 Spine 分层 PSD"
+  default_prompt: "Use $layerforge to decompose this anime character image into a Spine-ready layered PSD."

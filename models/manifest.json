@@ -1,0 +1,17 @@
+{
+  "models": {
+    "sam2.1_hiera_base_plus": {
+      "filename": "sam2/sam2.1_hiera_base_plus.pt",
+      "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt",
+      "config": "configs/sam2.1/sam2.1_hiera_b+.yaml",
+      "sha256": "a2345aede8715ab1d5d31b4a509fb160c5a4af1970f199d9054ccfb746c004c5",
+      "size_bytes": 323606802
+    }
+  },
+  "vendor": {
+    "sam2": {
+      "repository": "https://github.com/facebookresearch/sam2.git",
+      "commit": "2b90b9f5ceec907a1c18123530e92e794ad901a4"
+    }
+  }
+}
