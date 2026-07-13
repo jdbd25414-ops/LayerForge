@@ -11,5 +11,7 @@ models/**/*.safetensors
 vendor/sam2/
 work/
 outputs/
+profiles/local/
+benchmarks/**/benchmark-report.json
 coverage.xml
 .coverage

@@ -56,6 +56,7 @@ def bbox_from_mask(
         "anatomy": 4,
         "rigid_prop": 4,
         "hair": 8,
+        "clothing": 8,
         "thin_prop": 12,
     }[part.quality_profile]
     scale = (canvas_height or height) / 1536
@@ -173,12 +174,15 @@ def mask_topology(mask: np.ndarray) -> dict[str, int | float]:
         x, y, w, h, area = map(int, hole_stats[index])
         if x > 0 and y > 0 and x + w < width and y + h < height:
             holes.append(area)
+    ys, xs = np.where(mask)
     return {
         "components": len(areas),
         "largest_component_ratio": (areas[0] / total) if areas else 0.0,
         "small_components": sum(area < 32 for area in areas),
         "holes": len(holes),
         "hole_pixels": sum(holes),
+        "bbox_width": int(xs.max() - xs.min() + 1) if xs.size else 0,
+        "bbox_height": int(ys.max() - ys.min() + 1) if ys.size else 0,
     }
 
 
@@ -478,12 +482,25 @@ def evaluate_mask_candidate(
     hole_ratio = float(topology["hole_pixels"]) / area
     hole_score = 1.0 - min(1.0, hole_ratio / 0.005)
     containment = 1.0 - min(1.0, outside_ratio / 0.10)
+    rectangularity = area / max(
+        int(topology["bbox_width"]) * int(topology["bbox_height"]), 1
+    )
+    profile_score = 1.0
+    if part.quality_profile in {"anatomy", "clothing", "rigid_prop"}:
+        profile_score = 0.6 * component_score + 0.4 * hole_score
+    elif part.quality_profile == "hair":
+        profile_score = 0.7 * component_score + 0.3 * hole_score
+    elif part.quality_profile == "thin_prop":
+        profile_score = min(1.0, largest_ratio / 0.70)
+    if part.quality_profile == "rigid_prop":
+        profile_score = 0.6 * profile_score + 0.4 * min(1.0, rectangularity / 0.35)
     score = (
-        0.35 * float(sam_score)
-        + 0.25 * edge_alignment
-        + 0.15 * containment
-        + 0.15 * component_score
-        + 0.10 * hole_score
+        0.30 * float(sam_score)
+        + 0.23 * edge_alignment
+        + 0.14 * containment
+        + 0.13 * component_score
+        + 0.08 * hole_score
+        + 0.12 * profile_score
     )
     failures: list[str] = []
     if not positive_ok:
@@ -494,9 +511,12 @@ def evaluate_mask_candidate(
         failures.append("outside_prompt_box")
     if not component_ok:
         failures.append("fragmented")
+    if part.hole_policy == "fill_micro" and int(topology["hole_pixels"]) > max(32, area // 500):
+        failures.append("unexpected_holes")
     minimum_fill = {
         "anatomy": 0.12,
         "hair": 0.08,
+        "clothing": 0.08,
         "rigid_prop": 0.05,
         "thin_prop": 0.005,
     }[part.quality_profile]
@@ -508,6 +528,8 @@ def evaluate_mask_candidate(
         "box_containment": containment,
         "component_score": component_score,
         "hole_score": hole_score,
+        "profile_score": profile_score,
+        "rectangularity": rectangularity,
         "composite_score": score,
         "outside_box_ratio": outside_ratio,
         "box_fill_ratio": box_fill_ratio,
@@ -557,20 +579,35 @@ def assign_confident_ownership(
     parts: list[PartSpec],
     source_edges: np.ndarray,
     margin: float = 1.0,
+    source_rgb: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
     """Create clean source-pixel ownership and leave low-confidence pixels unassigned."""
     height, width = subject_mask.shape
     scores: list[np.ndarray] = []
     eligible: list[np.ndarray] = []
     valid_parts: list[PartSpec] = []
+    lab = (
+        cv2.cvtColor(source_rgb[..., :3].astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+        if source_rgb is not None
+        else None
+    )
     for part in parts:
         mask = masks.get(part.id)
         lowres = logits.get(part.id)
         quality = part.segmentation_quality or {}
-        if mask is None or lowres is None or part.segmentation_failure or not np.any(mask):
+        if mask is None or lowres is None or not np.any(mask):
             continue
         full = cv2.resize(lowres.astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
         adjusted = full + (float(quality.get("composite_score", 0.5)) - 0.5) * 2.0
+        if part.segmentation_failure:
+            adjusted -= 0.75
+        if lab is not None:
+            core = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            samples = lab[core if np.any(core) else mask]
+            if samples.size:
+                mean = np.median(samples, axis=0)
+                distance = np.linalg.norm(lab - mean, axis=2)
+                adjusted += np.clip(1.0 - distance / 35.0, -1.0, 1.0) * 0.35
         adjusted[~mask] = -np.inf
         scores.append(adjusted)
         eligible.append(mask)
@@ -743,12 +780,20 @@ def make_contact_sheet(
     font = ImageFont.load_default()
     for idx, (name, mask) in enumerate(entries):
         preview = source[..., :3].copy()
-        color = np.array(color_for_index(idx), dtype=np.uint8)
+        risk = name.startswith("[RISK]")
+        color = np.array((255, 32, 32) if risk else color_for_index(idx), dtype=np.uint8)
         preview[mask] = (preview[mask].astype(np.float32) * 0.35 + color * 0.65).astype(np.uint8)
         image = Image.fromarray(preview).resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
         x, y = (idx % columns) * thumb_w, (idx // columns) * cell_h
         sheet.paste(image, (x, y))
         draw = ImageDraw.Draw(sheet)
-        draw.text((x + 8, y + thumb_h + 8), name, fill=(255, 255, 255), font=font)
+        if risk:
+            draw.rectangle((x + 1, y + 1, x + thumb_w - 2, y + thumb_h - 2), outline=(255, 32, 32), width=5)
+        draw.text(
+            (x + 8, y + thumb_h + 8),
+            name,
+            fill=(255, 80, 80) if risk else (255, 255, 255),
+            font=font,
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(path)

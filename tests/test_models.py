@@ -27,7 +27,7 @@ def test_manifest_round_trip(tmp_path) -> None:
     loaded = JobManifest.load(path)
     assert loaded.job_id == "test"
     assert loaded.parts[0].id == "face"
-    assert loaded.schema_version == 3
+    assert loaded.schema_version == 4
 
 
 def test_parts_plan_quality_defaults_are_backward_compatible() -> None:

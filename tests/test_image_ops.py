@@ -200,6 +200,32 @@ def test_confident_ownership_leaves_close_overlap_unassigned() -> None:
     assert np.all(unassigned[:, 6:10])
 
 
+def test_low_confidence_candidate_remains_available_for_manual_review() -> None:
+    subject = np.ones((12, 12), dtype=bool)
+    mask = np.zeros_like(subject)
+    mask[2:10, 2:10] = True
+    part = PartSpec(
+        id="torso",
+        name="torso",
+        group="body",
+        z_index=1,
+        pivot=(6, 6),
+        bbox=(1, 1, 11, 11),
+        prompt_box=(1, 1, 11, 11),
+        segmentation_failure="edge_quality",
+        segmentation_quality={"composite_score": 0.7},
+    )
+    logits = np.full((4, 4), 5.0, dtype=np.float32)
+    owned, _, _ = assign_confident_ownership(
+        subject,
+        {"torso": mask},
+        {"torso": logits},
+        [part],
+        np.zeros_like(subject),
+    )
+    assert np.any(owned["torso"])
+
+
 def test_unassigned_recomputes_from_imported_part_masks() -> None:
     subject = np.ones((8, 8), dtype=bool)
     left = np.zeros_like(subject)

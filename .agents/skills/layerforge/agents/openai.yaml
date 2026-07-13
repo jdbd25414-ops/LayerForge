@@ -1,4 +1,4 @@
 interface:
   display_name: "LayerForge"
-  short_description: "将二次元角色立绘半自动拆成 Spine 分层 PSD"
-  default_prompt: "Use $layerforge to decompose this anime character image into a Spine-ready layered PSD."
+  short_description: "单次语义规划后在本地生成高质量 Spine 蒙版 PSD"
+  default_prompt: "Use $layerforge to plan this character once, then build a high-quality Spine mask-review PSD locally with balanced QA."

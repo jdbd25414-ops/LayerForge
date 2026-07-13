@@ -16,6 +16,7 @@ from psd_tools import PSDImage
 from rich.console import Console
 from rich.table import Table
 
+from .benchmarking import benchmark_cases, save_benchmark
 from .image_ops import (
     absorb_micro_unassigned,
     assign_confident_ownership,
@@ -41,8 +42,15 @@ from .image_ops import (
     smooth_mask_preserving_edges,
     source_edge_support,
 )
+from .learning import (
+    collect_correction_statistics,
+    load_learning_profile,
+    merge_learning_profile,
+    save_learning_profile,
+)
 from .models import JobManifest, PartsPlan
 from .psd import export_psd, extract_mask_channel_from_layer
+from .quality import part_allowed_region, risk_priority, validate_part_graph
 from .reference_profiles import (
     build_reference_profile,
     resolve_reference_profile,
@@ -227,6 +235,31 @@ def analyze(
     (paths.root / "parts-plan-template.json").write_text(
         draft.model_dump_json(indent=2), encoding="utf-8"
     )
+    analysis_brief = {
+        "schema_version": 1,
+        "goal": "Create one character-specific 20-35 layer visible-pixel Spine plan",
+        "subject_bbox": bbox,
+        "required_fields": [
+            "parent",
+            "z_index",
+            "quality_profile",
+            "expected_components",
+            "hole_policy",
+            "positive_points",
+            "negative_points",
+            "visibility",
+        ],
+        "groups": ["head", "body", "arms", "legs", "accessories"],
+        "rules": [
+            "Use not_visible for planned parts with no reliable source pixels",
+            "Use tight prompt boxes and at least one positive point for every visible part",
+            "Declare occluded_by only when a visible foreground layer overlaps the part",
+            "Split accessories by independent motion or z-depth, never with generic prop names",
+        ],
+    }
+    (paths.root / "analysis-brief.json").write_text(
+        json.dumps(analysis_brief, indent=2), encoding="utf-8"
+    )
     _render_plan_preview(
         pil_image,
         bbox,
@@ -262,6 +295,9 @@ def apply_plan(
         raise typer.BadParameter("part ids and names must be unique")
     if len(set(z_values)) != len(z_values):
         raise typer.BadParameter("part z_index values must be unique")
+    graph_errors = validate_part_graph(plan.parts)
+    if graph_errors:
+        raise typer.BadParameter("; ".join(graph_errors))
     forbidden = {"prop_back", "prop_front"} & set(ids)
     if forbidden:
         raise typer.BadParameter(
@@ -292,7 +328,7 @@ def apply_plan(
                     "visible_core_mask": None,
                     "review_mask": None,
                     "auto_overlap_mask": None,
-                    "status": "pending",
+                    "status": "not_visible" if part.visibility == "not_visible" else "pending",
                 }
             )
         )
@@ -304,7 +340,7 @@ def apply_plan(
         reference_profile=str(profile_path) if profile_path else None,
     )
     saved_plan.write_text(validated.model_dump_json(indent=2), encoding="utf-8")
-    manifest.schema_version = 3
+    manifest.schema_version = 4
     manifest.plan_source = rel(saved_plan, paths.root)
     manifest.reference_profile = str(profile_path) if profile_path else None
     manifest.parts = clean_parts
@@ -347,13 +383,33 @@ def build_reference_profile_command(
 def segment(
     job: str,
     device: Annotated[str, typer.Option(help="auto, mps, or cpu")] = "auto",
+    quality: Annotated[
+        str, typer.Option("--quality", help="fast, balanced, or quality")
+    ] = "balanced",
 ) -> None:
     """Run SAM2 using the manifest prompt boxes and points."""
     root = find_project_root()
     paths, manifest = load_job(job, root)
     source_path = abs_job(manifest.source_copy, paths.root)
     source = read_rgba(source_path)
-    result = segment_image(root, source[..., :3], manifest.subject_bbox, manifest.parts, device)
+    if quality not in {"fast", "balanced", "quality"}:
+        raise typer.BadParameter("quality must be fast, balanced, or quality")
+    manifest.quality_preset = quality  # type: ignore[assignment]
+    learned_path = (
+        Path(manifest.learned_profile)
+        if manifest.learned_profile
+        else root / "profiles" / "local" / "local.json"
+    )
+    learned_profile = load_learning_profile(learned_path) if learned_path.exists() else None
+    result = segment_image(
+        root,
+        source[..., :3],
+        manifest.subject_bbox,
+        manifest.parts,
+        device,
+        quality,  # type: ignore[arg-type]
+        learned_profile,
+    )
     subject_seed = result.subject_mask.copy()
     for part in manifest.parts:
         if not result.failures[part.id]:
@@ -387,7 +443,11 @@ def segment(
             candidate_dir / f"{part.id}-logits.npz",
             logits=result.candidate_logits[part.id],
         )
-        if part.segmentation_failure:
+        if part.visibility == "not_visible":
+            part.status = "not_visible"
+            line_preserved_masks[part.id] = np.zeros_like(subject_mask)
+            continue
+        if not np.any(result.masks[part.id]):
             line_preserved_masks[part.id] = np.zeros_like(subject_mask)
             continue
         contour_refined = refine_mask_with_grabcut(
@@ -395,11 +455,13 @@ def segment(
             result.masks[part.id],
             part.segmentation_bbox or bbox_from_mask(result.masks[part.id], part),
         )
+        semantic_region = part_allowed_region(part, manifest.parts, subject_mask.shape)
+        contour_refined &= semantic_region
         refined, recovered = preserve_line_art_edges(
             source,
             contour_refined,
             radius=3,
-            allowed_mask=subject_mask,
+            allowed_mask=subject_mask & semantic_region,
         )
         line_preserved_masks[part.id] = refined & subject_mask
         outline_repair |= recovered
@@ -410,6 +472,7 @@ def segment(
         result.logits,
         manifest.parts,
         edges,
+        source_rgb=source,
     )
     del owner_map
     canvas_area = manifest.width * manifest.height
@@ -418,7 +481,7 @@ def segment(
     postprocessed: dict[str, np.ndarray] = {}
     for part in manifest.parts:
         current = owned_masks[part.id]
-        if part.segmentation_failure or not np.any(current):
+        if not np.any(current):
             postprocessed[part.id] = np.zeros_like(subject_mask)
             continue
         other_union = np.zeros_like(subject_mask)
@@ -437,7 +500,11 @@ def segment(
     # declared foreground occluders. This uses semantic z-order evidence rather
     # than assigning an arbitrary nearby region.
     for part in sorted(manifest.parts, key=lambda item: item.z_index, reverse=True):
-        if np.any(owned_masks[part.id]) or part.segmentation_failure:
+        if (
+            np.any(owned_masks[part.id])
+            or part.segmentation_failure
+            or part.visibility == "not_visible"
+        ):
             continue
         declared_front = np.zeros_like(subject_mask)
         for front_id in part.occluded_by:
@@ -530,7 +597,17 @@ def segment(
     highlight_path = paths.previews_dir / "unassigned-highlight.png"
     _save_unassigned_highlight(source, unassigned, highlight_path)
     manifest.subject_mask = rel(subject_path, paths.root)
-    meaningful_unassigned = int(np.count_nonzero(unassigned)) > 0
+    subject_pixels_early = max(int(np.count_nonzero(subject_mask)), 1)
+    component_count, _, component_stats, _ = cv2.connectedComponentsWithStats(
+        unassigned.astype(np.uint8), 8
+    )
+    largest_unassigned = (
+        int(component_stats[1:, cv2.CC_STAT_AREA].max()) if component_count > 1 else 0
+    )
+    meaningful_unassigned = bool(
+        largest_unassigned > max_hole_area
+        and np.count_nonzero(unassigned) / subject_pixels_early >= 0.001
+    )
     manifest.unassigned_mask = rel(unassigned_path, paths.root) if meaningful_unassigned else None
     manifest.device = result.device  # type: ignore[assignment]
     part_reports: list[dict[str, object]] = []
@@ -547,7 +624,9 @@ def segment(
         part.visible_core_mask = rel(mask_path, paths.root)
         part.review_mask = rel(review_path, paths.root)
         part.auto_overlap_mask = rel(overlap_path, paths.root)
-        if part.segmentation_failure:
+        if part.visibility == "not_visible":
+            part.status = "not_visible"
+        elif part.segmentation_failure:
             part.status = "manual_required"
         else:
             part.status = "segmented"
@@ -589,6 +668,11 @@ def segment(
     line_retention = float(
         np.count_nonzero(outer_band & covered) / max(np.count_nonzero(outer_band), 1)
     )
+    risk_parts = sorted(
+        [part for part in manifest.parts if part.status == "manual_required"],
+        key=risk_priority,
+        reverse=True,
+    )
     qa_report = {
         "schema_version": 2,
         "job_id": manifest.job_id,
@@ -605,8 +689,21 @@ def segment(
             "line_art_repair_pixels": int(np.count_nonzero(outline_repair)),
             "outer_line_retention": line_retention,
             "failed_parts": [part.id for part in manifest.parts if part.segmentation_failure],
+            "quality_preset": quality,
+            "review_required": [part.id for part in risk_parts],
+            "elapsed_seconds": result.elapsed_seconds,
+            "mps_runtime_under_10_minutes": result.device != "mps"
+            or result.elapsed_seconds <= 600,
         },
         "parts": part_reports,
+        "recommended_review_order": [
+            {
+                "id": part.id,
+                "name": part.name,
+                "reason": part.segmentation_failure,
+            }
+            for part in risk_parts
+        ],
     }
     qa_path = paths.reports_dir / "mask-quality.json"
     qa_path.write_text(json.dumps(qa_report, indent=2), encoding="utf-8")
@@ -615,6 +712,16 @@ def segment(
     heatmap[..., :3] = (heatmap[..., :3].astype(np.float32) * 0.35).astype(np.uint8)
     heatmap[..., :3][unassigned] = (255, 0, 200)
     save_rgba(heatmap, paths.reports_dir / "mask-problems.png")
+    risk_mask = unassigned.copy()
+    for part in risk_parts:
+        risk_mask |= review_binary.get(part.id, np.zeros_like(subject_mask))
+    risk_highlight = source.copy()
+    risk_highlight[..., :3] = (risk_highlight[..., :3].astype(np.float32) * 0.35).astype(
+        np.uint8
+    )
+    risk_highlight[..., :3][risk_mask] = (255, 32, 32)
+    save_rgba(risk_highlight, paths.previews_dir / "risk-highlight.png")
+    save_mask(risk_mask, paths.masks_dir / "risk.png")
     manifest.notes.append(
         f"Topology repair absorbed {sum(absorbed_pixels.values())} micro pixels; "
         f"meaningful UNASSIGNED={unassigned_pixels} ({unassigned_ratio:.2%})"
@@ -648,13 +755,17 @@ def checkpoint(
         layers: list[dict[str, object]] = []
         for part in manifest.parts:
             mask_reference = part.review_mask or part.corrected_mask
-            if not mask_reference or part.segmentation_failure:
+            if not mask_reference or part.visibility == "not_visible":
                 continue
             channel = read_mask_channel(
                 abs_job(mask_reference, paths.root), (manifest.width, manifest.height)
             )
             entries.append(
-                (f"{part.name}  score={part.confidence or 0:.3f}", channel > 0)
+                (
+                    f"{'[RISK] ' if part.status == 'manual_required' else ''}"
+                    f"{part.name}  score={part.confidence or 0:.3f}",
+                    channel > 0,
+                )
             )
             layers.append(
                 {
@@ -663,6 +774,22 @@ def checkpoint(
                     "z_index": part.z_index,
                     "source_path": str(source_path),
                     "mask_path": str(abs_job(mask_reference, paths.root)),
+                }
+            )
+        risk_path = paths.masks_dir / "risk.png"
+        risk_highlight_path = paths.previews_dir / "risk-highlight.png"
+        if risk_path.exists() and np.any(
+            read_mask(risk_path, (manifest.width, manifest.height))
+        ):
+            layers.append(
+                {
+                    "name": "RISK-HIGHLIGHT",
+                    "group": "QA",
+                    "z_index": 10002,
+                    "source_path": str(risk_highlight_path),
+                    "mask_path": str(risk_path),
+                    "hidden": True,
+                    "group_hidden": True,
                 }
             )
         if manifest.unassigned_mask:
@@ -787,9 +914,10 @@ def import_masks(
     manifest.notes.append(
         f"Recomputed UNASSIGNED after import: {int(np.count_nonzero(unassigned))} pixels"
     )
-    manifest.schema_version = 3
     manifest.mask_review_source = str(psd_path)
     manifest.mask_review_sha256 = digest
+    manifest.last_import_snapshot = str(snapshot)
+    manifest.schema_version = 4
     manifest.save(paths.manifest)
     console.print(f"[green]Imported[/green] {imported} corrected masks from {psd_path}")
 
@@ -811,6 +939,73 @@ def approve(
         raise typer.BadParameter("stage must be masks")
     manifest.save(paths.manifest)
     console.print(f"[green]Approved[/green] {stage}")
+
+
+@app.command("build-review")
+def build_review(
+    job: str,
+    plan_path: Annotated[Path, typer.Argument(exists=True, dir_okay=False, resolve_path=True)],
+    quality: Annotated[
+        str, typer.Option("--quality", help="fast, balanced, or quality")
+    ] = "balanced",
+    device: Annotated[str, typer.Option(help="auto, mps, or cpu")] = "auto",
+    profile: Annotated[str | None, typer.Option("--profile")] = None,
+) -> None:
+    """Apply one semantic plan and build the final local mask-review package."""
+    plan = PartsPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+    if not 20 <= len(plan.parts) <= 35:
+        raise typer.BadParameter("build-review requires a standard 20-35 part semantic plan")
+    apply_plan(job, plan_path, profile)
+    segment(job, device, quality)
+    checkpoint(job, "masks")
+
+
+@app.command()
+def learn(
+    job: str,
+    profile: Annotated[str, typer.Option("--profile")] = "local",
+) -> None:
+    """Learn anonymous aggregate correction statistics from an imported review PSD."""
+    root = find_project_root()
+    paths, manifest = load_job(job, root)
+    if not manifest.last_import_snapshot:
+        raise typer.BadParameter("import a corrected review PSD before learning")
+    snapshot = Path(manifest.last_import_snapshot)
+    if not snapshot.exists():
+        raise typer.BadParameter(f"pre-import snapshot is missing: {snapshot}")
+    update = collect_correction_statistics(manifest, paths.root, snapshot)
+    if not update["classes"]:
+        raise typer.BadParameter("snapshot contains no comparable review masks")
+    output = root / "profiles" / "local" / f"{slugify(profile)}.json"
+    merged = merge_learning_profile(load_learning_profile(output), update)
+    save_learning_profile(merged, output)
+    manifest.learned_profile = str(output)
+    manifest.notes.append(
+        f"Learned anonymous correction statistics for {sum(v['samples'] for v in update['classes'].values())} parts"
+    )
+    manifest.save(paths.manifest)
+    console.print(f"[green]Updated local learning profile[/green]: {output}")
+
+
+@app.command()
+def benchmark(
+    cases_dir: Annotated[Path, typer.Argument(exists=True, file_okay=False, resolve_path=True)],
+    output: Annotated[Path | None, typer.Option("--output", dir_okay=False)] = None,
+) -> None:
+    """Compare predicted and corrected PNG masks in a regression case directory."""
+    report = benchmark_cases(cases_dir)
+    destination = output or cases_dir / "benchmark-report.json"
+    save_benchmark(report, destination)
+    summary = report["summary"]
+    console.print(
+        f"[{'green' if summary['passed'] else 'yellow'}]Benchmark[/]: "
+        f"parts={summary['parts']} IoU={summary['mean_iou']:.3f} "
+        f"boundary-F1={summary['mean_boundary_f1']:.3f} edge-p95={summary['edge_p95']:.2f}px"
+    )
+    if not summary["parts"]:
+        raise typer.Exit(2)
+    if not summary["passed"]:
+        raise typer.Exit(1)
 
 
 @app.command("model-info")

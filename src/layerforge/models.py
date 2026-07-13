@@ -7,8 +7,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 BBox = tuple[int, int, int, int]
-QualityProfile = Literal["anatomy", "hair", "rigid_prop", "thin_prop"]
+QualityProfile = Literal["anatomy", "hair", "clothing", "rigid_prop", "thin_prop"]
 HolePolicy = Literal["fill_micro", "preserve"]
+Visibility = Literal["visible", "not_visible"]
 JobState = Literal[
     "analyzed",
     "segmented",
@@ -40,6 +41,7 @@ class PartSpec(BaseModel):
     expected_components: int = Field(default=1, ge=1, le=16)
     quality_profile: QualityProfile = "anatomy"
     hole_policy: HolePolicy = "fill_micro"
+    visibility: Visibility = "visible"
     confidence: float | None = None
     selected_candidate: int | None = None
     segmentation_quality: dict[str, Any] | None = None
@@ -52,7 +54,7 @@ class PartSpec(BaseModel):
     visible_core_mask: str | None = None
     review_mask: str | None = None
     auto_overlap_mask: str | None = None
-    status: Literal["pending", "segmented", "manual_required"] = "pending"
+    status: Literal["pending", "segmented", "manual_required", "not_visible"] = "pending"
 
     @field_validator("bbox", "prompt_box")
     @classmethod
@@ -64,7 +66,7 @@ class PartSpec(BaseModel):
 
 
 class JobManifest(BaseModel):
-    schema_version: int = 3
+    schema_version: int = 4
     job_id: str
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -84,6 +86,9 @@ class JobManifest(BaseModel):
     mask_qa_report: str | None = None
     mask_review_source: str | None = None
     mask_review_sha256: str | None = None
+    last_import_snapshot: str | None = None
+    quality_preset: Literal["fast", "balanced", "quality"] = "balanced"
+    learned_profile: str | None = None
     parts: list[PartSpec]
     notes: list[str] = Field(default_factory=list)
 

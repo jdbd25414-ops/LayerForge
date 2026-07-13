@@ -18,7 +18,8 @@ from .image_ops import (
     smooth_mask_preserving_edges,
     source_edge_support,
 )
-from .models import PartSpec
+from .models import PartSpec, PointPrompt
+from .quality import QUALITY_PRESETS, QualityPreset, segmentation_order
 
 
 @dataclass
@@ -118,6 +119,32 @@ def _prepare_candidate(
     return prepared, quality
 
 
+def _sibling_negative_points(
+    part: PartSpec,
+    accepted: dict[str, np.ndarray],
+    by_id: dict[str, PartSpec],
+) -> list[PointPrompt]:
+    x0, y0, x1, y1 = part.prompt_box
+    points: list[PointPrompt] = []
+    for other_id, mask in accepted.items():
+        other = by_id[other_id]
+        if other.group != part.group and other_id not in part.occluded_by:
+            continue
+        if part.parent == other_id or other.parent == part.id:
+            continue
+        overlap = np.zeros_like(mask)
+        overlap[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
+        if not np.any(overlap):
+            continue
+        distance = cv2.distanceTransform(overlap.astype(np.uint8), cv2.DIST_L2, 3)
+        y, x = np.unravel_index(int(np.argmax(distance)), distance.shape)
+        if distance[y, x] >= 2:
+            points.append(PointPrompt(x=float(x), y=float(y), label=0))
+        if len(points) >= 3:
+            break
+    return points
+
+
 def _mask_touches_bbox(mask: np.ndarray, bbox: tuple[int, int, int, int]) -> bool:
     x0, y0, x1, y1 = bbox
     if x1 <= x0 or y1 <= y0:
@@ -194,7 +221,13 @@ def _predict_part(
     predictor,
     source_rgb: np.ndarray,
     part: PartSpec,
+    quality_preset: QualityPreset = "balanced",
+    learned_class: dict[str, object] | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, float, int, dict[str, object], str | None]:
+    settings = QUALITY_PRESETS[quality_preset]
+    learned_metrics = (learned_class or {}).get("metrics", {})
+    learned_samples = int((learned_class or {}).get("samples", 0))
+    learned_edit_ratio = float(learned_metrics.get("edit_ratio", 0.0))
     raw_masks, scores, lowres = _predict_candidates(predictor, part)
     candidates: list[np.ndarray] = []
     qualities: list[dict[str, object]] = []
@@ -249,7 +282,9 @@ def _predict_part(
         selected_score = float(tight_scores[0])
         selected_quality = tight_quality
 
-    while not bool(selected_quality["valid"]) and refinement_round < 2:
+    while not bool(selected_quality["valid"]) and refinement_round < int(
+        settings["refinement_rounds"]
+    ):
         refinement_round += 1
         positives, negatives = automatic_refinement_points(
             selected_mask,
@@ -288,7 +323,12 @@ def _predict_part(
 
     detailer_bbox: tuple[int, int, int, int] | None = None
     needs_detailer = (
-        float(selected_quality.get("edge_alignment", 0.0)) < 0.90
+        float(selected_quality.get("edge_alignment", 0.0))
+        < min(
+            0.97,
+            float(settings["detailer_edge_threshold"])
+            + (min(0.03, learned_edit_ratio * 0.2) if learned_samples >= 3 else 0.0),
+        )
         or float(selected_quality.get("outside_box_ratio", 1.0)) > 0.02
         or int(selected_quality.get("small_components", 0)) > 0
     )
@@ -363,6 +403,8 @@ def segment_image(
     subject_box: tuple[int, int, int, int],
     parts: list[PartSpec],
     requested_device: str = "auto",
+    quality_preset: QualityPreset = "balanced",
+    learned_profile: dict[str, object] | None = None,
 ) -> SegmentationResult:
     preferred = choose_device() if requested_device == "auto" else requested_device
     devices = [preferred]
@@ -396,7 +438,32 @@ def segment_image(
             selected_candidates: dict[str, int] = {}
             qualities: dict[str, dict[str, object]] = {}
             failures: dict[str, str | None] = {}
-            for part in parts:
+            accepted: dict[str, np.ndarray] = {}
+            by_id = {part.id: part for part in parts}
+            for part in segmentation_order(parts):
+                if part.visibility == "not_visible":
+                    empty = np.zeros(image_rgb.shape[:2], dtype=bool)
+                    lowres = np.full((1, 256, 256), -16.0, dtype=np.float32)
+                    masks[part.id] = empty
+                    scores[part.id] = 1.0
+                    logits[part.id] = lowres[0]
+                    candidates[part.id] = [empty]
+                    candidate_logits[part.id] = lowres
+                    selected_candidates[part.id] = 0
+                    qualities[part.id] = {
+                        "valid": True,
+                        "not_visible": True,
+                        "composite_score": 1.0,
+                        "failure_reasons": [],
+                    }
+                    failures[part.id] = None
+                    continue
+                sibling_negatives = _sibling_negative_points(part, accepted, by_id)
+                runtime_part = part.model_copy(
+                    update={
+                        "negative_points": [*part.negative_points, *sibling_negatives],
+                    }
+                )
                 (
                     part_candidates,
                     part_candidate_logits,
@@ -405,7 +472,13 @@ def segment_image(
                     selected,
                     quality,
                     failure,
-                ) = _predict_part(predictor, image_rgb, part)
+                ) = _predict_part(
+                    predictor,
+                    image_rgb,
+                    runtime_part,
+                    quality_preset,
+                    (learned_profile or {}).get("classes", {}).get(part.quality_profile),
+                )
                 masks[part.id] = part_candidates[selected]
                 scores[part.id] = score
                 logits[part.id] = selected_logit
@@ -414,6 +487,8 @@ def segment_image(
                 selected_candidates[part.id] = selected
                 qualities[part.id] = quality
                 failures[part.id] = failure
+                if bool(quality.get("valid")):
+                    accepted[part.id] = part_candidates[selected]
             return SegmentationResult(
                 masks=masks,
                 scores=scores,
