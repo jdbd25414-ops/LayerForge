@@ -89,7 +89,10 @@ def build_reference_profile(root: Path, name: str, *, max_images: int = 0) -> di
     return {
         "schema_version": 1,
         "name": name,
-        "source": str(root.resolve()),
+        # Do not persist the source path: profiles may be shared and local paths can reveal
+        # usernames, project codenames, or proprietary directory structures.
+        "source": "local-directory",
+        "source_path_stored": False,
         "source_art_copied": False,
         "counts": {
             "png_discovered": len(discovered_paths),

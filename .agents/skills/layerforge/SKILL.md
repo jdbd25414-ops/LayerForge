@@ -1,6 +1,6 @@
 ---
 name: layerforge
-description: Decompose one anime or illustrated character into editable, Spine-ready visible layers and a high-quality Photoshop mask-review PSD using one semantic planning pass followed by local SAM2 segmentation, risk-driven refinement, topology repair, QA, and optional anonymous correction learning. Use for full-body or half-body character PNG/JPEG splitting, native Photoshop masks, corrected-mask import, or mask benchmarks. Do not use for occlusion reconstruction, AI inpainting, Live2D parameter modeling, multi-character scenes, or ordinary image generation.
+description: Decompose one anime or illustrated character into editable, Spine-ready visible layers and a high-quality Photoshop mask-review PSD using one semantic planning pass followed by local SAM2 segmentation, risk-driven refinement, topology repair, QA, and optional local correction learning. Use for full-body or half-body character PNG/JPEG splitting, native Photoshop masks, corrected-mask import, or mask benchmarks. Do not use for occlusion reconstruction, AI inpainting, Live2D parameter modeling, multi-character scenes, or ordinary image generation.
 ---
 
 # LayerForge
@@ -60,15 +60,15 @@ If dependencies or SAM2 are absent, run
    uv run layerforge approve <id> masks
    ```
 
-6. Optionally learn aggregate correction behavior without retaining artwork:
+6. Optionally learn aggregate correction behavior locally without retaining artwork:
 
    ```bash
    uv run layerforge learn <id> --profile local
    ```
 
-   Local profiles live under ignored `profiles/local/`. For regression data containing matching
-   `predicted/` and `corrected/` PNG names, run `layerforge benchmark <cases-dir>` and reject
-   parameter changes when its quality gates fail.
+   No profile data is uploaded. Local profiles live under ignored `profiles/local/`. For regression
+   data containing matching `predicted/` and `corrected/` PNG names, run
+   `layerforge benchmark <cases-dir>` and reject parameter changes when its quality gates fail.
 
 7. Report the approved review PSD as the final artifact. Do not call ImageGen or continue into
    hidden-region reconstruction.

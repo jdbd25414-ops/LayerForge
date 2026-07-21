@@ -1,8 +1,22 @@
 [project]
 name = "layerforge"
 version = "0.1.0"
-description = "Semi-automatic anime character decomposition for Spine-ready layered PSD files"
+description = "Local character decomposition into editable, Spine-oriented Photoshop mask-review PSDs"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12,<3.13"
+keywords = ["character-rigging", "image-segmentation", "photoshop", "psd", "sam2", "spine"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Graphics",
+]
 dependencies = [
   "imagehash>=4.3.2",
   "numpy>=1.26.4",
@@ -21,6 +35,11 @@ dependencies = [
 
 [project.scripts]
 layerforge = "layerforge.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/jdbd25414-ops/LayerForge"
+Issues = "https://github.com/jdbd25414-ops/LayerForge/issues"
+Repository = "https://github.com/jdbd25414-ops/LayerForge.git"
 
 [dependency-groups]
 dev = [

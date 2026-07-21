@@ -47,6 +47,18 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def has_commit(repository: Path, commit: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(repository), "cat-file", "-e", f"{commit}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[4]
     manifest_path = root / "models" / "manifest.json"
@@ -55,20 +67,24 @@ def main() -> int:
     network_env.setdefault("UV_HTTP_TIMEOUT", "300")
     network_env.setdefault("UV_HTTP_RETRIES", "10")
     network_env.setdefault("UV_CONCURRENT_DOWNLOADS", "4")
-    network_env.setdefault("UV_DEFAULT_INDEX", "https://pypi.tuna.tsinghua.edu.cn/simple")
     network_env["SAM2_BUILD_CUDA"] = "0"
 
     run(["uv", "python", "install", "3.12"], root, network_env)
     vendor = root / "vendor" / "sam2"
+    repository = data["vendor"]["sam2"]["repository"]
     if not (vendor / ".git").exists():
         vendor.parent.mkdir(parents=True, exist_ok=True)
-        run(
-            ["git", "clone", "--depth", "1", data["vendor"]["sam2"]["repository"], str(vendor)],
-            root,
-        )
+        vendor.mkdir(parents=True, exist_ok=True)
+        run(["git", "init", str(vendor)], root)
+        run(["git", "-C", str(vendor), "remote", "add", "origin", repository], root)
     pinned_commit = data["vendor"]["sam2"].get("commit")
     if pinned_commit:
-        run(["git", "-C", str(vendor), "checkout", pinned_commit], root)
+        if not has_commit(vendor, pinned_commit):
+            run(["git", "-C", str(vendor), "fetch", "--depth", "1", "origin", pinned_commit], root)
+        run(["git", "-C", str(vendor), "checkout", "--detach", pinned_commit], root)
+    else:
+        run(["git", "-C", str(vendor), "fetch", "--depth", "1", "origin", "HEAD"], root)
+        run(["git", "-C", str(vendor), "checkout", "--detach", "FETCH_HEAD"], root)
     commit = subprocess.check_output(
         ["git", "-C", str(vendor), "rev-parse", "HEAD"], text=True
     ).strip()

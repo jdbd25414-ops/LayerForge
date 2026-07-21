@@ -25,3 +25,6 @@ def test_reference_profile_records_topology_and_soft_edges(tmp_path: Path) -> No
     assert profile["topology"]["single_significant_component_ratio"] == 1.0
     assert profile["edges"]["unique_alpha_values_median"] > 2
     assert profile["source_art_copied"] is False
+    assert profile["source"] == "local-directory"
+    assert profile["source_path_stored"] is False
+    assert str(tmp_path) not in str(profile)

@@ -1,4 +1,4 @@
 interface:
   display_name: "LayerForge"
-  short_description: "单次语义规划后在本地生成高质量 Spine 蒙版 PSD"
+  short_description: "Build an editable Spine mask-review PSD locally"
   default_prompt: "Use $layerforge to plan this character once, then build a high-quality Spine mask-review PSD locally with balanced QA."

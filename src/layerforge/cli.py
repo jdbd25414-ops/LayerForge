@@ -60,7 +60,10 @@ from .sam2_backend import segment_image, verify_install
 from .taxonomy import default_parts
 from .workspace import create_job, find_project_root, load_job, slugify
 
-app = typer.Typer(no_args_is_help=True, help="Semi-automatic Spine character layer decomposition")
+app = typer.Typer(
+    no_args_is_help=True,
+    help="Local character decomposition into Spine-oriented Photoshop mask-review PSDs",
+)
 console = Console()
 
 
@@ -368,7 +371,7 @@ def build_reference_profile_command(
         int, typer.Option("--max-images", min=0, help="0 analyzes all PNG assets")
     ] = 0,
 ) -> None:
-    """Build a reusable statistical profile without copying source artwork."""
+    """Build a local statistical profile without copying artwork or storing its path."""
     root = find_project_root()
     profile = build_reference_profile(folder, slugify(name), max_images=max_images)
     output = root / "profiles" / f"{slugify(name)}.json"
@@ -965,7 +968,7 @@ def learn(
     job: str,
     profile: Annotated[str, typer.Option("--profile")] = "local",
 ) -> None:
-    """Learn anonymous aggregate correction statistics from an imported review PSD."""
+    """Learn aggregate correction statistics locally from an imported review PSD."""
     root = find_project_root()
     paths, manifest = load_job(job, root)
     if not manifest.last_import_snapshot:
@@ -981,7 +984,7 @@ def learn(
     save_learning_profile(merged, output)
     manifest.learned_profile = str(output)
     manifest.notes.append(
-        f"Learned anonymous correction statistics for {sum(v['samples'] for v in update['classes'].values())} parts"
+        f"Learned local correction statistics for {sum(v['samples'] for v in update['classes'].values())} parts"
     )
     manifest.save(paths.manifest)
     console.print(f"[green]Updated local learning profile[/green]: {output}")

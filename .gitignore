@@ -12,6 +12,7 @@ vendor/sam2/
 work/
 outputs/
 profiles/local/
+profiles/*.json
 benchmarks/**/benchmark-report.json
 coverage.xml
 .coverage
