@@ -121,6 +121,9 @@ mask filenames under `predicted/` and `corrected/` directories and can be checke
 uv run layerforge benchmark benchmarks/cases
 ```
 
+Report suspected vulnerabilities through the process in [SECURITY.md](SECURITY.md), not through a
+public issue.
+
 ## Third-party software
 
 LayerForge downloads and uses Meta's SAM 2 source and model checkpoint. SAM 2 has its own license

@@ -28,8 +28,8 @@ dependencies = [
   "scikit-image>=0.24.0",
   "scipy>=1.14.1",
   "sam-2",
-  "torch==2.7.1",
-  "torchvision==0.22.1",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "typer>=0.12.5",
 ]
 
