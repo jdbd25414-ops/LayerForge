@@ -8,7 +8,7 @@
     "test": "node --test tests-js/*.test.mjs"
   },
   "dependencies": {
-    "ag-psd": "^29.0.0",
-    "sharp": "^0.34.0"
+    "ag-psd": "^31.0.2",
+    "sharp": "^0.35.3"
   }
 }
